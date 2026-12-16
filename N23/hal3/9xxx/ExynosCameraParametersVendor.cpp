@@ -22,6 +22,9 @@
 #include "ExynosCameraUtils.h"
 #include "ExynosCameraParameters.h"
 #include "ExynosCameraMetadataConverter.h"
+#if defined(USE_CAMERA_EXYNOS9820_META) && !defined(USE_CAMERA_EXYNOS9820_F62_META)
+#include "ExynosCameraWdrModes.h"
+#endif
 
 namespace android {
 
@@ -458,6 +461,110 @@ bool ExynosCameraParameters::isSupportedFunction(enum SUPPORTED_HW_FUNCTION_TYPE
 
     return functionSupport;
 }
+
+#if defined(USE_CAMERA_EXYNOS9820_META) && !defined(USE_CAMERA_EXYNOS9820_F62_META)
+bool ExynosCameraParameters::isNativeWdrModeSupported(void)
+{
+    const int configMode = m_configurations->getConfigMode();
+    const bool recording = m_configurations->getMode(CONFIGURATION_RECORDING_MODE);
+    if (!m_staticInfo->sceneHDRSupport || !m_useSizeTable
+        || m_camIdInfo->numOfSensors != 1
+        || (configMode != CONFIG_MODE::NORMAL && configMode != CONFIG_MODE::HIGHSPEED_60)
+        || (configMode == CONFIG_MODE::HIGHSPEED_60 && !recording)
+        || m_configurations->getMode(CONFIGURATION_PIP_MODE)
+        || m_configurations->getMode(CONFIGURATION_VISION_MODE)
+        || m_configurations->getMode(CONFIGURATION_VIDEO_STABILIZATION_MODE)
+        || m_configurations->getModeValue(CONFIGURATION_VT_MODE) != 0
+        || m_configurations->getModeValue(CONFIGURATION_EXTEND_SENSOR_MODE) != EXTEND_SENSOR_MODE_NONE) {
+        return false;
+    }
+
+#ifdef USE_DUAL_CAMERA
+    if (m_configurations->getMode(CONFIGURATION_DUAL_MODE))
+        return false;
+#endif
+#ifdef USE_BINNING_MODE
+    if (getBinningMode())
+        return false;
+#endif
+
+    uint32_t minFps = 0, maxFps = 0;
+    m_configurations->getPreviewFpsRange(&minFps, &maxFps);
+#ifdef SUPPORT_VENDOR_DYNAMIC_SENSORMODE
+    if (m_configurations->getMode(CONFIGURATION_FULL_SIZE_SENSOR_LUT_MODE)) {
+        const int fps = m_configurations->getModeValue(CONFIGURATION_FULL_SIZE_SENSOR_LUT_FPS_VALUE);
+        if (fps <= 0)
+            return false;
+        maxFps = static_cast<uint32_t>(fps);
+    }
+#endif
+
+    if ((configMode == CONFIG_MODE::HIGHSPEED_60 && maxFps != 60)
+        || (configMode == CONFIG_MODE::NORMAL && maxFps > 30))
+        return false;
+
+    int lut[SIZE_LUT_INDEX_END] = {};
+    if (m_getPreviewSizeList(lut) != NO_ERROR)
+        return false;
+
+    /* Use the same sensor geometry as initPipes(), not the application's
+     * output size or the BNS size. A restart reuses allocated buffers.
+     */
+    if (lut[SENSOR_W] <= 0 || lut[SENSOR_H] <= 0
+        || lut[BNS_W] <= 0 || lut[BNS_H] <= 0
+        || lut[BCROP_W] <= 0 || lut[BCROP_H] <= 0
+        || lut[BDS_W] <= 0 || lut[BDS_H] <= 0
+        || lut[BNS_W] > lut[SENSOR_W] || lut[BNS_H] > lut[SENSOR_H]
+        || lut[BCROP_W] > lut[BNS_W] || lut[BCROP_H] > lut[BNS_H]
+        || lut[BDS_W] > lut[BCROP_W] || lut[BDS_H] > lut[BCROP_H]) {
+        return false;
+    }
+
+    using exynos9820_wdr::Sensor;
+    Sensor sensor;
+    switch (m_staticInfo->sensorId) {
+    case SENSOR_NAME_SAK2L4:
+        sensor = Sensor::SAK2L4;
+        break;
+    case SENSOR_NAME_S5K3J1:
+        sensor = Sensor::S5K3J1;
+        break;
+    default:
+        return false;
+    }
+
+    const bool fullSize = m_configurations->getMode(CONFIGURATION_FULL_SIZE_LUT_MODE);
+    if (fullSize && !recording)
+        return false;
+
+    if (recording) {
+        uint32_t videoW = 0, videoH = 0;
+        m_configurations->getSize(CONFIGURATION_VIDEO_SIZE, &videoW, &videoH);
+        /* UHD expands the BDS output and selects the full-size ISP scenario.
+         * Permit only the existing rear UHD30 recording profile here; the
+         * sensor geometry and crop must still pass the checks below.
+         */
+        if (fullSize && !exynos9820_wdr::supportsFullSizeRecording(sensor, videoW, videoH, maxFps))
+            return false;
+        if (videoW == 0 || videoH == 0
+            || videoW > static_cast<uint32_t>(lut[BCROP_W])
+            || videoH > static_cast<uint32_t>(lut[BCROP_H]))
+            return false;
+
+        /* Firmware has separate UHD/QHD and FHD 60 fps WDR scenarios.
+         * The rear sensor exposes FHD and UHD at 60; front does not.
+         */
+        if (maxFps == 60 && !((videoW == 1920 && videoH == 1080)
+                            || (videoW == 3840 && videoH == 2160)))
+            return false;
+        if (sensor == Sensor::S5K3J1 && videoW == 3840 && videoH == 2160)
+            return false;
+    }
+
+    return exynos9820_wdr::supportsNormalMode(sensor, lut[SENSOR_W],
+                                               lut[SENSOR_H], maxFps);
+}
+#endif
 
 status_t ExynosCameraParameters::m_getPreviewSizeList(int *sizeList)
 {
